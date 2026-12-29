@@ -29,6 +29,7 @@ fn run() -> Result<()> {
         "simplify-gff" => simplify_gff_command(&options),
         "transcript-ids" => transcript_ids_command(&options),
         "rename-chr" => rename_chr_command(&options),
+        "plot-gene" => plot_gene_command(&options),
         command => Err(format!("unknown command {command:?}; use --help").into()),
     }
 }
@@ -46,11 +47,13 @@ fn print_help() {
            genestructor-metrics simplify-gff --input FILE --out FILE\n\
            genestructor-metrics transcript-ids --input FILE --out FILE\n\
            genestructor-metrics rename-chr --input FILE --out FILE\n\
+           genestructor-metrics plot-gene --ranked FILE --gff FILE --gene ID [--out FILE.svg]\n\
          \n\
          `structure` reads .pdb and .cif files and emits per-residue pLDDT counts.\n\
          `table` combines the same evidence inputs as scripts/build_metrics_table.R.\n\
          `simplify-gff` retains selected GFF3 attributes; `transcript-ids` writes\n\
-         ID/Parent pairs for mRNA features; `rename-chr` prefixes numeric 1-12."
+         ID/Parent pairs for mRNA features; `rename-chr` prefixes numeric 1-12.\n\
+         `plot-gene` renders ranked gene models to SVG."
     );
 }
 
@@ -278,6 +281,322 @@ fn rename_chr_command(options: &HashMap<String, String>) -> Result<()> {
     }
     println!("Renamed {renamed} chromosome fields in {output}");
     Ok(())
+}
+
+#[derive(Clone)]
+struct PlotFeature {
+    start: i64,
+    end: i64,
+    kind: String,
+}
+
+struct PlotTranscript {
+    id: String,
+    rank: u32,
+    score: String,
+    source: String,
+    strand: String,
+    features: Vec<PlotFeature>,
+}
+
+fn plot_gene_command(options: &HashMap<String, String>) -> Result<()> {
+    let ranked_path = required(options, "ranked")?;
+    let gff_path = required(options, "gff")?;
+    let gene = required(options, "gene")?;
+    let default_output = format!("{}.svg", sanitize_filename(gene));
+    let output = options
+        .get("out")
+        .map(String::as_str)
+        .unwrap_or(&default_output);
+    if !output.to_ascii_lowercase().ends_with(".svg") {
+        return Err("plot-gene currently writes SVG; --out must end in .svg".into());
+    }
+    let width_inches = options
+        .get("width")
+        .map(|value| value.parse::<f64>())
+        .transpose()?
+        .unwrap_or(10.0);
+    if !width_inches.is_finite() || width_inches < 7.0 {
+        return Err("--width must be a finite number of at least 7 inches".into());
+    }
+
+    let ranked_rows = read_delimited(ranked_path, '\t')?;
+    let ranked_header = ranked_rows.first().ok_or("ranked table is empty")?;
+    let gene_col = header_index(ranked_header, "Gene")?;
+    let rank_col = header_index(ranked_header, "ML_rank")?;
+    let collapsed_col = header_index(ranked_header, "transcript_id_collapsed")?;
+    let score_col = header_index(ranked_header, "median_pred_CT")?;
+    let mut transcripts = Vec::new();
+    let mut seen = HashSet::new();
+    for (line_number, row) in ranked_rows.iter().enumerate().skip(1) {
+        if row.len() <= gene_col.max(rank_col).max(collapsed_col).max(score_col)
+            || row[gene_col] != gene
+        {
+            continue;
+        }
+        let rank = row[rank_col].parse::<u32>().map_err(|error| {
+            format!(
+                "{ranked_path}:{}: invalid ML_rank: {error}",
+                line_number + 1
+            )
+        })?;
+        for id in row[collapsed_col]
+            .split([';', ','])
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != "NA")
+        {
+            if seen.insert(id.to_owned()) {
+                transcripts.push(PlotTranscript {
+                    id: id.to_owned(),
+                    rank,
+                    score: row[score_col].clone(),
+                    source: source_for_transcript(id),
+                    strand: String::new(),
+                    features: Vec::new(),
+                });
+            }
+        }
+    }
+    if transcripts.is_empty() {
+        return Err(format!("gene {gene:?} not found in {ranked_path}").into());
+    }
+
+    let transcript_lookup = transcripts
+        .iter()
+        .enumerate()
+        .map(|(index, transcript)| (transcript.id.clone(), index))
+        .collect::<HashMap<_, _>>();
+    for line in BufReader::new(File::open(gff_path)?).lines() {
+        let line = line?;
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let fields = line.split('\t').collect::<Vec<_>>();
+        if fields.len() < 9 || !matches!(fields[2], "CDS" | "five_prime_UTR" | "three_prime_UTR") {
+            continue;
+        }
+        let Ok(start) = fields[3].parse::<i64>() else {
+            continue;
+        };
+        let Ok(end) = fields[4].parse::<i64>() else {
+            continue;
+        };
+        let attributes = parse_gff_attributes(fields[8]);
+        let Some(parent) = attributes.get("Parent") else {
+            continue;
+        };
+        if let Some(&transcript_index) = transcript_lookup.get(parent) {
+            let transcript = &mut transcripts[transcript_index];
+            transcript.strand = fields[6].to_owned();
+            transcript.features.push(PlotFeature {
+                start: start.min(end),
+                end: start.max(end),
+                kind: fields[2].to_owned(),
+            });
+        }
+    }
+    transcripts.retain(|transcript| !transcript.features.is_empty());
+    if transcripts.is_empty() {
+        return Err(format!("no CDS or UTR features found for gene {gene:?} in {gff_path}").into());
+    }
+    transcripts.sort_by(|left, right| {
+        let left_length = transcript_bounds(left).1 - transcript_bounds(left).0;
+        let right_length = transcript_bounds(right).1 - transcript_bounds(right).0;
+        left.rank
+            .cmp(&right.rank)
+            .then_with(|| right_length.cmp(&left_length))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    let width = width_inches * 96.0;
+    write_gene_svg(output, gene, width, &transcripts)?;
+    println!("Wrote gene model plot to {output}");
+    Ok(())
+}
+
+fn transcript_bounds(transcript: &PlotTranscript) -> (i64, i64) {
+    (
+        transcript
+            .features
+            .iter()
+            .map(|feature| feature.start)
+            .min()
+            .unwrap_or(0),
+        transcript
+            .features
+            .iter()
+            .map(|feature| feature.end)
+            .max()
+            .unwrap_or(0),
+    )
+}
+
+fn source_for_transcript(id: &str) -> String {
+    if id.starts_with("OsNip") {
+        "Gramene".to_owned()
+    } else if id.starts_with("LOC") {
+        "RGAP".to_owned()
+    } else if id.starts_with("Os") {
+        "RAPDB".to_owned()
+    } else {
+        "Other".to_owned()
+    }
+}
+
+fn write_gene_svg(
+    output: &str,
+    gene: &str,
+    width: f64,
+    transcripts: &[PlotTranscript],
+) -> Result<()> {
+    let height = (150.0 + transcripts.len() as f64 * 64.0).max(400.0);
+    let left = 250.0;
+    let right = width - 250.0;
+    let x_min = transcripts
+        .iter()
+        .map(|transcript| transcript_bounds(transcript).0)
+        .min()
+        .unwrap_or(0);
+    let x_max = transcripts
+        .iter()
+        .map(|transcript| transcript_bounds(transcript).1)
+        .max()
+        .unwrap_or(1);
+    let span = (x_max - x_min).max(1) as f64;
+    let scale_x = |position: i64| left + (position - x_min) as f64 / span * (right - left);
+    let colors = [
+        ("RAPDB", "#E69F00"),
+        ("RGAP", "#56B4E9"),
+        ("Gramene", "#009E73"),
+        ("Other", "#999999"),
+    ];
+    let mut svg = File::create(output)?;
+    writeln!(
+        svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}px\" height=\"{height:.0}px\" viewBox=\"0 0 {width:.0} {height:.0}\">"
+    )?;
+    writeln!(svg, "<rect width=\"100%\" height=\"100%\" fill=\"white\"/>")?;
+    writeln!(
+        svg,
+        "<text x=\"{:.1}\" y=\"34\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"20\" font-weight=\"bold\">Gene models for {}</text>",
+        width / 2.0,
+        xml_escape(gene)
+    )?;
+
+    let axis_y = height - 60.0;
+    writeln!(svg, "<line x1=\"{left:.1}\" y1=\"{axis_y:.1}\" x2=\"{right:.1}\" y2=\"{axis_y:.1}\" stroke=\"#444\"/>")?;
+    for tick in 0..=4 {
+        let x = left + (right - left) * tick as f64 / 4.0;
+        let coordinate = x_min as f64 + span * tick as f64 / 4.0;
+        writeln!(
+            svg,
+            "<line x1=\"{x:.1}\" y1=\"{axis_y:.1}\" x2=\"{x:.1}\" y2=\"{:.1}\" stroke=\"#444\"/>",
+            axis_y + 5.0
+        )?;
+        writeln!(
+            svg,
+            "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"11\" fill=\"#333\">{:.2} Mb</text>",
+            axis_y + 21.0,
+            coordinate / 1_000_000.0
+        )?;
+    }
+    writeln!(
+        svg,
+        "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"12\">Genomic coordinates</text>",
+        width / 2.0,
+        height - 12.0
+    )?;
+
+    for (index, transcript) in transcripts.iter().enumerate() {
+        let y = 90.0 + index as f64 * 64.0;
+        let (start, end) = transcript_bounds(transcript);
+        let x_start = scale_x(start);
+        let x_end = scale_x(end);
+        let color = colors
+            .iter()
+            .find(|(source, _)| *source == transcript.source)
+            .map(|(_, color)| *color)
+            .unwrap_or("#999999");
+        writeln!(svg, "<line x1=\"{x_start:.2}\" y1=\"{y:.2}\" x2=\"{x_end:.2}\" y2=\"{y:.2}\" stroke=\"#222\" stroke-width=\"2\"/>")?;
+        for feature in &transcript.features {
+            let x1 = scale_x(feature.start);
+            let x2 = scale_x(feature.end);
+            let feature_height = if feature.kind == "CDS" { 18.0 } else { 10.0 };
+            writeln!(
+                svg,
+                "<rect x=\"{x1:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{feature_height:.1}\" fill=\"{color}\" stroke=\"white\" stroke-width=\"0.5\"/>",
+                y - feature_height / 2.0,
+                (x2 - x1).max(1.0)
+            )?;
+        }
+        let direction = if transcript.strand == "-" { -1.0 } else { 1.0 };
+        let (tip_x, base_x) = if direction > 0.0 {
+            (x_end + 14.0, x_end)
+        } else {
+            (x_start - 14.0, x_start)
+        };
+        writeln!(
+            svg,
+            "<path d=\"M {base_x:.2} {y:.2} L {tip_x:.2} {:.2} L {base_x:.2} {:.2} Z\" fill=\"#222\"/>",
+            y - 6.0,
+            y + 6.0
+        )?;
+        let (label_x, anchor) = if transcript.strand == "-" {
+            (x_end + 22.0, "start")
+        } else {
+            (x_start - 22.0, "end")
+        };
+        writeln!(
+            svg,
+            "<text x=\"{label_x:.2}\" y=\"{:.2}\" text-anchor=\"{anchor}\" font-family=\"sans-serif\" font-size=\"12\" font-weight=\"bold\" fill=\"{color}\">{}</text>",
+            y - 2.0,
+            xml_escape(&transcript.id)
+        )?;
+        writeln!(
+            svg,
+            "<text x=\"{label_x:.2}\" y=\"{:.2}\" text-anchor=\"{anchor}\" font-family=\"sans-serif\" font-size=\"11\" fill=\"#333\">Rank {}, p={}</text>",
+            y + 14.0,
+            transcript.rank,
+            xml_escape(&transcript.score)
+        )?;
+    }
+
+    let legend_y = 54.0;
+    let mut legend_x = (width - 360.0) / 2.0;
+    for (source, color) in colors {
+        writeln!(svg, "<rect x=\"{legend_x:.1}\" y=\"{legend_y:.1}\" width=\"12\" height=\"12\" fill=\"{color}\"/>")?;
+        writeln!(
+            svg,
+            "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"11\">{source}</text>",
+            legend_x + 17.0,
+            legend_y + 11.0
+        )?;
+        legend_x += 90.0;
+    }
+    writeln!(svg, "</svg>")?;
+    Ok(())
+}
+
+fn sanitize_filename(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 fn structure_command(options: &HashMap<String, String>) -> Result<()> {
@@ -1087,6 +1406,15 @@ mod tests {
         let attributes = parse_gff_attributes("ID=tx1;Parent=g1;ID=tx2");
         assert_eq!(attributes["ID"], "tx1");
         assert_eq!(attributes["Parent"], "g1");
+    }
+
+    #[test]
+    fn plot_helpers_escape_svg_content_and_identify_sources() {
+        assert_eq!(xml_escape("A&B <gene>"), "A&amp;B &lt;gene&gt;");
+        assert_eq!(source_for_transcript("OsNip_001"), "Gramene");
+        assert_eq!(source_for_transcript("LOC_Os01"), "RGAP");
+        assert_eq!(source_for_transcript("Os01t0001"), "RAPDB");
+        assert_eq!(source_for_transcript("other"), "Other");
     }
 
     fn test_file(extension: &str, content: &str) -> std::path::PathBuf {

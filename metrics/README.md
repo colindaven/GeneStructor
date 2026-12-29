@@ -1,8 +1,8 @@
 # GeneStructor metrics (Rust)
 
 This dependency-free Rust CLI replaces the R structure-metrics and metrics-table
-steps, and includes the GFF helpers formerly provided by R/awk. It does not
-replace the R model scoring/ranking or plotting scripts.
+steps, includes the GFF helpers formerly provided by R/awk, and renders ranked
+gene models as SVG. It does not replace the R model scoring/ranking scripts.
 
 Build from this directory with `cargo build --release`; the executable will be
 at `target/release/genestructor-metrics`.
@@ -64,3 +64,21 @@ first GFF column, leaving comments and all other sequence IDs unchanged:
 ```sh
 genestructor-metrics rename-chr --input annotation.gff3 --out renamed.gff3
 ```
+
+## Ranked gene model plot
+
+Render the CDS/UTR tracks for one gene from the ranked table and GFF3:
+
+```sh
+genestructor-metrics plot-gene \
+  --ranked ranked.tsv \
+  --gff example/Os06g0113150.gff3 \
+  --gene Os06g0113150 \
+  --out Os06g0113150.svg
+```
+
+The SVG shows transcript tracks, strand direction, database-colored CDS/UTR
+features, transcript IDs, ranks, scores, and genomic coordinates. Collapsed
+transcript IDs in `transcript_id_collapsed` are expanded into separate tracks.
+`--width` sets the output width in inches (default 10); height scales with the
+number of tracks. SVG is the supported output format.

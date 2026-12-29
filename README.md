@@ -93,11 +93,12 @@ install.packages(c("data.table", "dplyr", "tidymodels", "glmnet", "bio3d"))
 install.packages(c("ggplot2", "cowplot", "tidyr", "stringr"))
 ```
 
-The structure and evidence-table metrics steps and GFF utilities also have a
+The metrics pipeline, GFF utilities, and ranked gene-model SVG plot also have a
 dependency-free Rust implementation in [`metrics/`](metrics/README.md). It can
 replace `structure_metrics.R`, `build_metrics_table.R`, `rename_chr_in_gff.r`,
-and the transcript-to-gene extraction in `Simplified_GFF.rmd` without an R
-installation; R is still needed for the trained-model ranking and plotting steps.
+the transcript-to-gene extraction in `Simplified_GFF.rmd`, and the ranked-gene
+plotting scripts without an R installation. R is still needed for trained-model
+scoring and ranking.
 
 **External tools**, only needed to compute metrics for new proteins (versions used in the manuscript):
 
