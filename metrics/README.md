@@ -18,6 +18,20 @@ Reads non-recursive `.pdb` and `.cif` files, takes the mean B-factor per residue
 residue count, and counts strictly above 50, 60, 70, 80, and 90. Unreadable
 structures are retained with `NA` metrics.
 
+For recursive ColabFold-style input, including JSON pTM/pLDDT sidecars:
+
+```sh
+genestructor-metrics scan-structures \
+  --input-dir predictions \
+  --out structure_metrics.csv \
+  --max-workers 4
+```
+
+This emits `idx`, file metadata, source, pTM, per-residue pLDDT statistics, and
+an error column. It processes `.json`, `.pdb`, and `.cif` files recursively;
+`--limit N` can restrict a run for inspection. Its output can be supplied to
+the `table` command as `--structures`.
+
 ## Combined evidence table
 
 ```sh
@@ -40,8 +54,28 @@ InterPro and Pfam coverage, and takes the maximum PSAURON score per protein.
 Missing metrics are written as `NA`. Structure and sequence evidence can be
 matched through `--structure-map`.
 
+The per-structure Foldseek directory post-processor is available as:
+
+```sh
+genestructor-metrics foldseek-batch \
+  --pdb-dir pdb \
+  --afsp-dir afsp \
+  --out all_foldseek_results.csv \
+  --exclude-taxon "Oryza sativa Japonica Group"
+```
+
+It selects the eligible hit with the lowest E-value from each `.m8` file and
+combines the PDB and AFSP hit columns by query filename, matching the original
+Python helper.
+
 The implementation uses only Rust's standard library. Run its focused tests
 with `cargo test`.
+
+The trained ensemble scoring/ranking step remains outside this Rust CLI: this
+checkout does not contain the `model_*.rds` files, and their serialized
+tidymodels preprocessing cannot be reproduced from the available files alone.
+External prediction/search tools (ColabFold, Foldseek, InterProScan, and
+PSAURON) also remain separate; this CLI processes their output files.
 
 ## GFF utilities
 

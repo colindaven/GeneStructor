@@ -3,7 +3,10 @@ use std::env;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Interval = (i64, i64);
@@ -30,6 +33,8 @@ fn run() -> Result<()> {
         "transcript-ids" => transcript_ids_command(&options),
         "rename-chr" => rename_chr_command(&options),
         "plot-gene" => plot_gene_command(&options),
+        "scan-structures" => scan_structures_command(&options),
+        "foldseek-batch" => foldseek_batch_command(&options),
         command => Err(format!("unknown command {command:?}; use --help").into()),
     }
 }
@@ -48,12 +53,16 @@ fn print_help() {
            genestructor-metrics transcript-ids --input FILE --out FILE\n\
            genestructor-metrics rename-chr --input FILE --out FILE\n\
            genestructor-metrics plot-gene --ranked FILE --gff FILE --gene ID [--out FILE.svg]\n\
+           genestructor-metrics scan-structures --input-dir DIR --out FILE.csv [--max-workers N] [--limit N]\n\
+           genestructor-metrics foldseek-batch --pdb-dir DIR --afsp-dir DIR --out FILE.csv [--exclude-taxon NAME]\n\
          \n\
          `structure` reads .pdb and .cif files and emits per-residue pLDDT counts.\n\
          `table` combines the same evidence inputs as scripts/build_metrics_table.R.\n\
          `simplify-gff` retains selected GFF3 attributes; `transcript-ids` writes\n\
          ID/Parent pairs for mRNA features; `rename-chr` prefixes numeric 1-12.\n\
-         `plot-gene` renders ranked gene models to SVG."
+         `plot-gene` renders ranked gene models to SVG; `scan-structures` recursively\n\
+         processes JSON/PDB/mmCIF files and emits pTM/pLDDT plus file metadata;\n\
+         `foldseek-batch` merges per-query Foldseek m8 directories."
     );
 }
 
@@ -577,6 +586,538 @@ fn write_gene_svg(
     Ok(())
 }
 
+#[derive(Default)]
+struct StructureFileMetrics {
+    idx: String,
+    file_name: String,
+    file_path: String,
+    file_type: String,
+    source: String,
+    ptm: Option<f64>,
+    mean_plddt: Option<f64>,
+    total_residues: Option<usize>,
+    plddt_counts: [Option<usize>; 5],
+    error: Option<String>,
+}
+
+fn scan_structures_command(options: &HashMap<String, String>) -> Result<()> {
+    let input_dir = required(options, "input-dir")?;
+    let output = required(options, "out")?;
+    let root = Path::new(input_dir);
+    if !root.is_dir() {
+        return Err(format!("input directory does not exist: {input_dir}").into());
+    }
+    let limit = options
+        .get("limit")
+        .map(|value| value.parse::<usize>())
+        .transpose()?;
+    let workers = options
+        .get("max-workers")
+        .map(|value| value.parse::<usize>())
+        .transpose()?
+        .unwrap_or(4)
+        .clamp(1, 4);
+    let mut paths = Vec::new();
+    collect_structure_paths(root, &mut paths)?;
+    paths.sort();
+    if let Some(limit) = limit.filter(|limit| *limit > 0) {
+        paths.truncate(limit);
+    }
+    if paths.is_empty() {
+        write_delimited(output, ',', &[], &[])?;
+        println!("No .json/.pdb/.cif files found. Wrote empty output to {output}");
+        return Ok(());
+    }
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::with_capacity(paths.len()));
+    thread::scope(|scope| {
+        for _ in 0..workers.min(paths.len()) {
+            let paths = &paths;
+            let next = &next;
+            let results = &results;
+            scope.spawn(move || loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = paths.get(index) else {
+                    break;
+                };
+                let metrics = parse_structure_file(path);
+                results
+                    .lock()
+                    .expect("metrics result mutex poisoned")
+                    .push((index, metrics));
+            });
+        }
+    });
+    let mut results = results
+        .into_inner()
+        .map_err(|_| "metrics result mutex poisoned")?;
+    results.sort_by_key(|(index, _)| *index);
+    let metrics = results
+        .into_iter()
+        .map(|(_, metrics)| metrics)
+        .collect::<Vec<_>>();
+    for metric in &metrics {
+        if let Some(error) = &metric.error {
+            eprintln!("warning: {}: {error}", metric.file_path);
+        }
+    }
+    let rows = metrics
+        .iter()
+        .map(StructureFileMetrics::to_row)
+        .collect::<Vec<_>>();
+    write_delimited(
+        output,
+        ',',
+        &[
+            "idx",
+            "file_name",
+            "file_path",
+            "file_type",
+            "source",
+            "ptm",
+            "mean_plddt",
+            "total_residues",
+            "plddt_50",
+            "plddt_60",
+            "plddt_70",
+            "plddt_80",
+            "plddt_90",
+            "error",
+        ],
+        &rows,
+    )?;
+    println!("Processed {} structure files to {output}", metrics.len());
+    Ok(())
+}
+
+impl StructureFileMetrics {
+    fn to_row(&self) -> Vec<String> {
+        let mut row = vec![
+            self.idx.clone(),
+            self.file_name.clone(),
+            self.file_path.clone(),
+            self.file_type.clone(),
+            self.source.clone(),
+            fmt_option(self.ptm),
+            fmt_option(self.mean_plddt),
+            self.total_residues
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "NA".into()),
+        ];
+        row.extend(self.plddt_counts.iter().map(|value| {
+            value
+                .map(|count| count.to_string())
+                .unwrap_or_else(|| "NA".into())
+        }));
+        row.push(self.error.clone().unwrap_or_else(|| "NA".into()));
+        row
+    }
+}
+
+fn collect_structure_paths(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_structure_paths(&path, paths)?;
+        } else if file_type.is_file()
+            && matches!(
+                path.extension()
+                    .and_then(|extension| extension.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("json" | "pdb" | "cif")
+            )
+        {
+            paths.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn parse_structure_file(path: &Path) -> StructureFileMetrics {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    let mut result = StructureFileMetrics {
+        idx: path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned(),
+        file_name: file_name.to_owned(),
+        file_path: path.to_string_lossy().into_owned(),
+        file_type: extension.to_ascii_lowercase(),
+        source: "other".to_owned(),
+        ..StructureFileMetrics::default()
+    };
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) => {
+            result.error = Some(error.to_string());
+            return result;
+        }
+    };
+    result.source = detect_source(path, &content);
+    result.ptm = extract_ptm(&content);
+    match extension.to_ascii_lowercase().as_str() {
+        "json" => match parse_json_structure(&content) {
+            Ok((ptm, scores)) => {
+                result.ptm = ptm.or(result.ptm);
+                set_plddt_summary(&mut result, scores);
+            }
+            Err(error) => result.error = Some(error),
+        },
+        "pdb" => {
+            let residues = parse_pdb_text(&content);
+            let scores = residue_mean_scores(&residues);
+            if scores.is_empty() {
+                result.error = Some("No valid B-factors extracted from PDB file".into());
+            }
+            set_plddt_summary(&mut result, scores);
+        }
+        "cif" => match parse_cif_text(&content) {
+            Ok(residues) => {
+                let scores = residue_mean_scores(&residues);
+                if scores.is_empty() {
+                    result.error = Some("No valid B-factors extracted from CIF file".into());
+                }
+                set_plddt_summary(&mut result, scores);
+            }
+            Err(error) => result.error = Some(error),
+        },
+        _ => result.error = Some(format!("Unsupported extension: .{extension}")),
+    }
+    result
+}
+
+fn parse_pdb_text(text: &str) -> BTreeMap<String, Vec<f64>> {
+    let mut residues = BTreeMap::new();
+    for line in text.lines() {
+        if !(line.starts_with("ATOM") || line.starts_with("HETATM")) || line.len() < 66 {
+            continue;
+        }
+        let chain = line.get(21..22).unwrap_or("").trim();
+        let sequence = line.get(22..26).unwrap_or("").trim();
+        let insertion = line.get(26..27).unwrap_or("").trim();
+        if let Ok(value) = line[60..66].trim().parse::<f64>() {
+            residues
+                .entry(format!("{chain}:{sequence}:{insertion}"))
+                .or_insert_with(Vec::new)
+                .push(value);
+        }
+    }
+    residues
+}
+
+fn parse_json_structure(text: &str) -> std::result::Result<(Option<f64>, Vec<f64>), String> {
+    let mut parser = SimpleJsonParser::new(text);
+    let value = parser.parse_value()?;
+    let ptm = json_find(&value, "ptm").and_then(json_number);
+    let plddt = json_find(&value, "plddt")
+        .map(|value| match value {
+            JsonValue::Array(values) => values.iter().filter_map(json_number).collect(),
+            value => json_number(value).into_iter().collect(),
+        })
+        .unwrap_or_default();
+    Ok((ptm, plddt))
+}
+
+fn set_plddt_summary(result: &mut StructureFileMetrics, scores: Vec<f64>) {
+    if scores.is_empty() {
+        return;
+    }
+    result.mean_plddt = Some(scores.iter().sum::<f64>() / scores.len() as f64);
+    result.total_residues = Some(scores.len());
+    result.plddt_counts = [50.0, 60.0, 70.0, 80.0, 90.0]
+        .map(|threshold| Some(scores.iter().filter(|score| **score > threshold).count()));
+}
+
+fn residue_mean_scores(residues: &BTreeMap<String, Vec<f64>>) -> Vec<f64> {
+    residues
+        .values()
+        .filter(|values| !values.is_empty())
+        .map(|values| values.iter().sum::<f64>() / values.len() as f64)
+        .collect()
+}
+
+fn detect_source(path: &Path, text: &str) -> String {
+    let sample = format!(
+        "{}\n{}",
+        path.to_string_lossy(),
+        text.chars().take(5000).collect::<String>()
+    )
+    .to_ascii_lowercase();
+    if sample.contains("colabfold") {
+        "colabfold".into()
+    } else if sample.contains("alphafold") || sample.contains("af2") {
+        "alphafold2".into()
+    } else {
+        "other".into()
+    }
+}
+
+fn extract_ptm(text: &str) -> Option<f64> {
+    for line in text.lines() {
+        let lowercase = line.to_ascii_lowercase();
+        let Some(position) = lowercase.find("ptm") else {
+            continue;
+        };
+        let suffix = &line[position + 3..];
+        let Some(delimiter) = suffix.find([':', '=']) else {
+            continue;
+        };
+        let number = suffix[delimiter + 1..]
+            .trim_start()
+            .chars()
+            .take_while(|character| {
+                character.is_ascii_digit() || matches!(character, '.' | '-' | '+')
+            })
+            .collect::<String>();
+        if let Ok(value) = number.parse::<f64>() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn json_find<'a>(value: &'a JsonValue, target: &str) -> Option<&'a JsonValue> {
+    match value {
+        JsonValue::Object(entries) => entries
+            .iter()
+            .find(|(key, _)| key == target)
+            .map(|(_, value)| value)
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find_map(|(_, value)| json_find(value, target))
+            }),
+        JsonValue::Array(values) => values.iter().find_map(|value| json_find(value, target)),
+        _ => None,
+    }
+}
+
+fn json_number(value: &JsonValue) -> Option<f64> {
+    match value {
+        JsonValue::Number(number) if number.is_finite() => Some(*number),
+        JsonValue::String(number) => number
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite()),
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+enum JsonValue {
+    Object(Vec<(String, JsonValue)>),
+    Array(Vec<JsonValue>),
+    String(String),
+    Number(f64),
+    Other,
+}
+
+struct SimpleJsonParser<'a> {
+    input: &'a [u8],
+    position: usize,
+}
+
+impl<'a> SimpleJsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input: input.as_bytes(),
+            position: 0,
+        }
+    }
+
+    fn parse_value(&mut self) -> std::result::Result<JsonValue, String> {
+        self.skip_whitespace();
+        match self.peek() {
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b'"') => self.parse_string().map(JsonValue::String),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(_) => {
+                while self.peek().is_some_and(|byte| {
+                    !matches!(byte, b',' | b']' | b'}' | b' ' | b'\n' | b'\r' | b'\t')
+                }) {
+                    self.position += 1;
+                }
+                Ok(JsonValue::Other)
+            }
+            None => Err("unexpected end of JSON".into()),
+        }
+    }
+
+    fn parse_object(&mut self) -> std::result::Result<JsonValue, String> {
+        self.position += 1;
+        let mut entries = Vec::new();
+        loop {
+            self.skip_whitespace();
+            if self.peek() == Some(b'}') {
+                self.position += 1;
+                break;
+            }
+            let key = self.parse_string()?;
+            self.skip_whitespace();
+            if self.peek() != Some(b':') {
+                return Err("expected ':' in JSON object".into());
+            }
+            self.position += 1;
+            let value = self.parse_value()?;
+            entries.push((key, value));
+            self.skip_whitespace();
+            match self.peek() {
+                Some(b',') => self.position += 1,
+                Some(b'}') => {
+                    self.position += 1;
+                    break;
+                }
+                _ => return Err("expected ',' or '}' in JSON object".into()),
+            }
+        }
+        Ok(JsonValue::Object(entries))
+    }
+
+    fn parse_array(&mut self) -> std::result::Result<JsonValue, String> {
+        self.position += 1;
+        let mut values = Vec::new();
+        loop {
+            self.skip_whitespace();
+            if self.peek() == Some(b']') {
+                self.position += 1;
+                break;
+            }
+            values.push(self.parse_value()?);
+            self.skip_whitespace();
+            match self.peek() {
+                Some(b',') => self.position += 1,
+                Some(b']') => {
+                    self.position += 1;
+                    break;
+                }
+                _ => return Err("expected ',' or ']' in JSON array".into()),
+            }
+        }
+        Ok(JsonValue::Array(values))
+    }
+
+    fn parse_string(&mut self) -> std::result::Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err("expected JSON string".into());
+        }
+        self.position += 1;
+        let mut output = String::new();
+        let mut segment_start = self.position;
+        while let Some(byte) = self.peek() {
+            match byte {
+                b'"' => {
+                    output.push_str(
+                        std::str::from_utf8(&self.input[segment_start..self.position])
+                            .map_err(|error| error.to_string())?,
+                    );
+                    self.position += 1;
+                    return Ok(output);
+                }
+                b'\\' => {
+                    output.push_str(
+                        std::str::from_utf8(&self.input[segment_start..self.position])
+                            .map_err(|error| error.to_string())?,
+                    );
+                    self.position += 1;
+                    match self.peek() {
+                        Some(b'"') => output.push('"'),
+                        Some(b'\\') => output.push('\\'),
+                        Some(b'/') => output.push('/'),
+                        Some(b'b') => output.push('\u{0008}'),
+                        Some(b'f') => output.push('\u{000c}'),
+                        Some(b'n') => output.push('\n'),
+                        Some(b'r') => output.push('\r'),
+                        Some(b't') => output.push('\t'),
+                        Some(b'u') => {
+                            self.position += 1;
+                            let first = self.parse_hex4()?;
+                            let codepoint = if (0xD800..=0xDBFF).contains(&first) {
+                                if self.input.get(self.position..self.position + 2) != Some(b"\\u")
+                                {
+                                    return Err("invalid JSON surrogate pair".into());
+                                }
+                                self.position += 2;
+                                let second = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&second) {
+                                    return Err("invalid JSON surrogate pair".into());
+                                }
+                                0x10000
+                                    + (((first as u32 - 0xD800) << 10) | (second as u32 - 0xDC00))
+                            } else if (0xDC00..=0xDFFF).contains(&first) {
+                                return Err("unexpected low surrogate in JSON string".into());
+                            } else {
+                                first as u32
+                            };
+                            output.push(
+                                char::from_u32(codepoint).ok_or("invalid Unicode code point")?,
+                            );
+                            segment_start = self.position;
+                            continue;
+                        }
+                        _ => return Err("invalid JSON escape".into()),
+                    }
+                    self.position += 1;
+                    segment_start = self.position;
+                }
+                _ => self.position += 1,
+            }
+        }
+        Err("unterminated JSON string".into())
+    }
+
+    fn parse_hex4(&mut self) -> std::result::Result<u16, String> {
+        let end = self
+            .position
+            .checked_add(4)
+            .ok_or("invalid Unicode escape")?;
+        let bytes = self
+            .input
+            .get(self.position..end)
+            .ok_or("truncated Unicode escape")?;
+        let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+        let value = u16::from_str_radix(text, 16).map_err(|error| error.to_string())?;
+        self.position = end;
+        Ok(value)
+    }
+
+    fn parse_number(&mut self) -> std::result::Result<JsonValue, String> {
+        let start = self.position;
+        while self
+            .peek()
+            .is_some_and(|byte| matches!(byte, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E'))
+        {
+            self.position += 1;
+        }
+        let number = std::str::from_utf8(&self.input[start..self.position])
+            .map_err(|error| error.to_string())?
+            .parse::<f64>()
+            .map_err(|error| error.to_string())?;
+        Ok(JsonValue::Number(number))
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.input.get(self.position).copied()
+    }
+
+    fn skip_whitespace(&mut self) {
+        while self.peek().is_some_and(|byte| byte.is_ascii_whitespace()) {
+            self.position += 1;
+        }
+    }
+}
+
 fn sanitize_filename(value: &str) -> String {
     value
         .chars()
@@ -738,9 +1279,12 @@ fn parse_pdb(path: &Path) -> Result<BTreeMap<String, Vec<f64>>> {
 }
 
 fn parse_cif(path: &Path) -> Result<BTreeMap<String, Vec<f64>>> {
-    let lines = BufReader::new(File::open(path)?)
-        .lines()
-        .collect::<std::io::Result<Vec<_>>>()?;
+    let text = fs::read_to_string(path)?;
+    parse_cif_text(&text).map_err(|error| error.into())
+}
+
+fn parse_cif_text(text: &str) -> std::result::Result<BTreeMap<String, Vec<f64>>, String> {
+    let lines = text.lines().collect::<Vec<_>>();
     let mut residues: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut index = 0;
     while index < lines.len() {
@@ -771,11 +1315,7 @@ fn parse_cif(path: &Path) -> Result<BTreeMap<String, Vec<f64>>> {
         let insertion_col = find_column(&["_atom_site.pdbx_PDB_ins_code"]);
         let (Some(b_col), Some(chain_col), Some(residue_col)) = (b_col, chain_col, residue_col)
         else {
-            return Err(format!(
-                "{}: atom_site loop lacks B-factor or residue columns",
-                path.display()
-            )
-            .into());
+            return Err("atom_site loop lacks B-factor or residue columns".to_owned());
         };
         while index < lines.len() {
             let trimmed = lines[index].trim();
@@ -790,7 +1330,7 @@ fn parse_cif(path: &Path) -> Result<BTreeMap<String, Vec<f64>>> {
             {
                 break;
             }
-            let fields = cif_tokens(trimmed)?;
+            let fields = cif_tokens(trimmed).map_err(|error| error.to_string())?;
             index += 1;
             if fields.len() != columns.len() {
                 continue;
@@ -1231,6 +1771,115 @@ fn parse_nonnegative(value: &str) -> Option<f64> {
         .filter(|number| *number >= 0.0 && number.is_finite())
 }
 
+fn foldseek_batch_command(options: &HashMap<String, String>) -> Result<()> {
+    let pdb_dir = required(options, "pdb-dir")?;
+    let afsp_dir = required(options, "afsp-dir")?;
+    let output = required(options, "out")?;
+    let exclude_taxon = options
+        .get("exclude-taxon")
+        .map(String::as_str)
+        .unwrap_or("Oryza sativa Japonica Group");
+    let columns = [
+        "query",
+        "target",
+        "alntmscore",
+        "lddt",
+        "fident",
+        "alnlen",
+        "mismatch",
+        "gapopen",
+        "qstart",
+        "qend",
+        "tstart",
+        "tend",
+        "evalue",
+        "bits",
+        "taxid",
+        "taxname",
+        "taxlineage",
+    ];
+    let pdb = read_foldseek_directory(pdb_dir, None, &columns)?;
+    let afsp = read_foldseek_directory(afsp_dir, Some(exclude_taxon), &columns)?;
+    let mut ids = pdb.keys().chain(afsp.keys()).cloned().collect::<Vec<_>>();
+    ids.sort();
+    ids.dedup();
+    let mut headers = vec!["idx".to_owned()];
+    headers.extend(columns.iter().map(|column| format!("{column}.pdb")));
+    headers.extend(columns.iter().map(|column| format!("{column}.sp")));
+    let rows = ids
+        .iter()
+        .map(|id| {
+            let mut row = vec![id.clone()];
+            row.extend(foldseek_hit_fields(pdb.get(id), columns.len()));
+            row.extend(foldseek_hit_fields(afsp.get(id), columns.len()));
+            row
+        })
+        .collect::<Vec<_>>();
+    let header_refs = headers.iter().map(String::as_str).collect::<Vec<_>>();
+    write_delimited(output, ',', &header_refs, &rows)?;
+    println!(
+        "Merged Foldseek results for {} queries into {output}",
+        ids.len()
+    );
+    Ok(())
+}
+
+fn read_foldseek_directory(
+    directory: &str,
+    exclude_taxon: Option<&str>,
+    columns: &[&str],
+) -> Result<HashMap<String, Vec<String>>> {
+    let mut files = fs::read_dir(directory)?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("m8"))
+        .collect::<Vec<_>>();
+    files.sort();
+    let mut hits = HashMap::new();
+    for path in files {
+        let filename = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        let id = filename.strip_suffix(".m8").unwrap_or(filename).to_owned();
+        let contents = fs::read_to_string(&path)?;
+        let mut best: Option<(f64, Vec<String>)> = None;
+        for line in contents.lines().filter(|line| !line.trim().is_empty()) {
+            let fields = line.split('\t').map(str::to_owned).collect::<Vec<_>>();
+            if fields.len() < columns.len() {
+                continue;
+            }
+            let Ok(evalue) = fields[12].parse::<f64>() else {
+                continue;
+            };
+            if !evalue.is_finite()
+                || evalue < 0.0
+                || evalue >= 1e-5
+                || exclude_taxon.is_some_and(|taxon| fields[15] == taxon)
+            {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(best_evalue, _)| evalue < *best_evalue)
+            {
+                best = Some((evalue, fields.into_iter().take(columns.len()).collect()));
+            }
+        }
+        if let Some((_, fields)) = best {
+            hits.insert(id, fields);
+        } else {
+            hits.insert(id, vec!["NA".to_owned(); columns.len()]);
+        }
+    }
+    Ok(hits)
+}
+
+fn foldseek_hit_fields(hit: Option<&Vec<String>>, length: usize) -> Vec<String> {
+    hit.cloned()
+        .unwrap_or_else(|| vec!["NA".to_owned(); length])
+}
+
 fn add_interpro(records: &mut [MetricRecord], path: &str) -> Result<()> {
     let mut intervals: HashMap<String, DomainIntervals> = HashMap::new();
     for row in read_delimited(path, '\t')? {
@@ -1415,6 +2064,83 @@ mod tests {
         assert_eq!(source_for_transcript("LOC_Os01"), "RGAP");
         assert_eq!(source_for_transcript("Os01t0001"), "RAPDB");
         assert_eq!(source_for_transcript("other"), "Other");
+    }
+
+    #[test]
+    fn colabfold_json_parser_reads_nested_ptm_plddt_and_unicode_escapes() {
+        let (ptm, scores) = parse_json_structure(
+            r#"{"metadata":{"name":"\u03b1","ptm":0.76},"plddt":[49.5,70,91]}"#,
+        )
+        .unwrap();
+        assert_eq!(ptm, Some(0.76));
+        assert_eq!(scores, vec![49.5, 70.0, 91.0]);
+    }
+
+    #[test]
+    fn recursive_structure_scan_reports_json_metrics_and_metadata() {
+        let path = test_file(
+            "json",
+            r#"{"model":"ColabFold","ptm":0.82,"plddt":[50,80,95]}"#,
+        );
+        let metric = parse_structure_file(&path);
+        assert_eq!(metric.idx, path.file_stem().unwrap().to_string_lossy());
+        assert_eq!(metric.source, "colabfold");
+        assert_eq!(metric.ptm, Some(0.82));
+        assert_eq!(metric.total_residues, Some(3));
+        assert_eq!(
+            metric.plddt_counts,
+            [Some(2), Some(2), Some(2), Some(1), Some(1)]
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn foldseek_directory_keeps_best_eligible_hit() {
+        let directory =
+            env::temp_dir().join(format!("genestructor-foldseek-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("query.m8");
+        let line = |target: &str, evalue: &str, bits: &str, taxname: &str| {
+            [
+                "query", target, "0.5", "0.4", "0.3", "100", "0", "0", "1", "100", "1", "100",
+                evalue, bits, "1", taxname, "lineage",
+            ]
+            .join("\t")
+        };
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n",
+                line("bad-evalue", "1e-3", "100", "other"),
+                line("self-hit", "1e-20", "200", "self"),
+                line("best", "1e-30", "300", "other")
+            ),
+        )
+        .unwrap();
+        let columns = [
+            "query",
+            "target",
+            "alntmscore",
+            "lddt",
+            "fident",
+            "alnlen",
+            "mismatch",
+            "gapopen",
+            "qstart",
+            "qend",
+            "tstart",
+            "tend",
+            "evalue",
+            "bits",
+            "taxid",
+            "taxname",
+            "taxlineage",
+        ];
+        let results =
+            read_foldseek_directory(directory.to_str().unwrap(), Some("self"), &columns).unwrap();
+        assert_eq!(results["query"][1], "best");
+        assert_eq!(results["query"][13], "300");
+        fs::remove_dir_all(directory).unwrap();
     }
 
     fn test_file(extension: &str, content: &str) -> std::path::PathBuf {

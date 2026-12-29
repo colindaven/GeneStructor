@@ -97,8 +97,10 @@ The metrics pipeline, GFF utilities, and ranked gene-model SVG plot also have a
 dependency-free Rust implementation in [`metrics/`](metrics/README.md). It can
 replace `structure_metrics.R`, `build_metrics_table.R`, `rename_chr_in_gff.r`,
 the transcript-to-gene extraction in `Simplified_GFF.rmd`, and the ranked-gene
-plotting scripts without an R installation. R is still needed for trained-model
-scoring and ranking.
+plotting scripts without an R installation. The Rust CLI also processes
+ColabFold JSON/PDB/mmCIF results recursively and merges per-structure Foldseek
+output. R is still needed for trained-model scoring and ranking; external
+prediction/search tools must still be run separately.
 
 **External tools**, only needed to compute metrics for new proteins (versions used in the manuscript):
 
