@@ -1,0 +1,8 @@
+[package]
+name = "genestructor-metrics"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "genestructor-metrics"
+path = "src/main.rs"
